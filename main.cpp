@@ -1,278 +1,327 @@
 #include "raylib.h"
+#include "rlgl.h"
 #include <vector>
 #include <cmath>
 #include <algorithm>
 #include <iostream>
+#include <string>
+#include <map>
 
-const int GRID_SIZE = 180; 
-const int CELL_SIZE = 4;
+const int GRID_SIZE = 140; 
+const int CELL_SIZE = 5;
 const int SCREEN_SIZE = GRID_SIZE * CELL_SIZE;
+const int MAX_BULLETS = 250;
 
-struct FluidType {
-    Color color;
-    float viscosity;
-    float mass;
-    bool glows;
-    float ior;
-    float surface_tension;
+enum GameState { LOBBY, PLAYING, LEVEL_UP, GAME_OVER, VICTORY };
+enum WeaponType { REPEATER, RAILGUN, MORTAR };
+enum CardType { MULTISHOT, HIGH_PRESSURE, REACTIVE_SHELLS, BOILING_WAKE };
+
+struct WeaponData { WeaponType type; int tier; int count; };
+struct Card { CardType type; std::string name; std::string desc; };
+struct Cell { float water, terrain, flash; };
+struct Bullet { Vector2 pos, prevPos, vel; float power, radius; bool active; bool isMortar; float timer; };
+
+std::map<WeaponType, WeaponData> inventory = {
+    {REPEATER, {REPEATER, 1, 4}}, {RAILGUN, {RAILGUN, 1, 1}}, {MORTAR, {MORTAR, 1, 2}}
 };
-
-const int MAX_FLUID_TYPES = 5;
-FluidType FLUID_REGISTRY[MAX_FLUID_TYPES] = {
-    {{40, 140, 255, 100}, 0.02f, 1.0f, false, 0.5f, 0.8f}, 
-    {{255, 70, 0, 255}, 0.6f, 2.5f, true, 0.2f, 0.5f},     
-    {{150, 255, 150, 60}, 0.01f, 0.2f, false, 0.15f, 0.05f},
-    {{180, 255, 50, 180}, 0.1f, 1.5f, true, 0.35f, 0.3f},  
-    {{255, 220, 100, 255}, 0.01f, 0.1f, true, 0.1f, 0.0f}  
-};
-
-struct Cell {
-    float densities[MAX_FLUID_TYPES];
-    float terrain_height;
-    float foam;
-    
-    Cell() : terrain_height(0.0f), foam(0.0f) {
-        for(int i = 0; i < MAX_FLUID_TYPES; i++) densities[i] = 0.0f;
-    }
-
-    float TotalFluid() const {
-        float d = 0;
-        for(int i=0; i<MAX_FLUID_TYPES; i++) d += densities[i];
-        return d;
-    }
-
-    float TotalHeight() const {
-        return terrain_height + TotalFluid();
-    }
-};
+WeaponType selectedWeapon = REPEATER;
 
 class FluidSim {
 public:
-    std::vector<Cell> grid;
-    int width, height;
-    float time;
+    Cell grid[GRID_SIZE * GRID_SIZE];
+    Cell next_grid[GRID_SIZE * GRID_SIZE];
+    float timer = 0;
+    float rain_timer = 0;
 
-    FluidSim(int w, int h) : width(w), height(h), time(0) {
-        grid.resize(w * h);
+    FluidSim() { Reset(); }
+    void Reset() { for(int i=0; i<GRID_SIZE*GRID_SIZE; i++) grid[i] = {0,0,0}; timer=0; }
+    inline int idx(int x, int y) {
+        int tx = (x < 0) ? 0 : (x >= GRID_SIZE ? GRID_SIZE - 1 : x);
+        int ty = (y < 0) ? 0 : (y >= GRID_SIZE ? GRID_SIZE - 1 : y);
+        return ty * GRID_SIZE + tx;
     }
 
-    inline int get_idx(int x, int y) {
-        x = std::clamp(x, 0, width - 1);
-        y = std::clamp(y, 0, height - 1);
-        return y * width + x;
-    }
-
-    void AddDensity(int x, int y, int type, float amount) {
-        for (int dy = -2; dy <= 2; dy++) {
-            for (int dx = -2; dx <= 2; dx++) {
-                int idx = get_idx(x + dx, y + dy);
-                grid[idx].densities[type] += amount / (1.5f + std::sqrt(dx*dx + dy*dy));
+    void AddDensity(int x, int y, float amt, int r) {
+        for(int dy=-r; dy<=r; dy++) for(int dx=-r; dx<=r; dx++) {
+            int tx = x + dx; int ty = y + dy;
+            if (tx >= 0 && tx < GRID_SIZE && ty >= 0 && ty < GRID_SIZE) {
+                int i = ty * GRID_SIZE + tx;
+                float d = std::sqrt((float)(dx*dx + dy*dy));
+                if (d <= (float)r) {
+                    grid[i].water = std::max(0.0f, grid[i].water + amt / (1.0f + d));
+                    if (amt < 0) grid[i].flash = 0.4f;
+                }
             }
         }
     }
 
-    void SetTerrain(int x, int y, float h) {
-        for (int dy = -2; dy <= 2; dy++) {
-            for (int dx = -2; dx <= 2; dx++) {
-                grid[get_idx(x + dx, y + dy)].terrain_height = h;
+    void Update(float dt) {
+        timer += dt;
+        if (timer < 115.0f) {
+            int drops = 1 + (int)(timer / 40.0f);
+            for(int i=0; i<drops; i++) {
+                int rx = GetRandomValue(10, GRID_SIZE-11);
+                int ry = GetRandomValue(10, GRID_SIZE-11);
+                AddDensity(rx, ry, 25.0f, 10);
+                grid[idx(rx, ry)].flash = 0.3f;
             }
         }
-    }
-
-    // Single simulation sub-step
-    void Step(float dt) {
-        std::vector<Cell> next_grid = grid;
-
-        for (int y = 0; y < height; y++) {
-            for (int x = 0; x < width; x++) {
-                int me = get_idx(x, y);
-                float h_me = grid[me].TotalHeight();
-                
-                int neighbors[4][2] = {{x+1, y}, {x-1, y}, {x, y+1}, {x, y-1}};
-                for (auto& n_pos : neighbors) {
-                    int n = get_idx(n_pos[0], n_pos[1]);
-                    float h_n = grid[n].TotalHeight();
-                    float h_diff = h_me - h_n;
-                    
-                    if (h_diff > 0.001f) {
-                        for (int t = 0; t < MAX_FLUID_TYPES; t++) {
-                            if (grid[me].densities[t] <= 0.0001f) continue;
-                            
-                            float visc = FLUID_REGISTRY[t].viscosity;
-                            float st = FLUID_REGISTRY[t].surface_tension;
-                            
-                            // Highly stable flow multiplier
-                            float flow = h_diff * (1.0f - visc) * dt * 4.0f;
-                            
-                            if (st > 0.01f) {
-                                if (grid[n].densities[t] < 0.1f) flow *= (1.0f - st);
-                            }
-
-                            // Gather/Scatter balance: Clamp to prevent negative density
-                            flow = std::min(flow, grid[me].densities[t] * 0.2f);
-                            
-                            next_grid[me].densities[t] -= flow;
-                            next_grid[n].densities[t] += flow;
-                            if (flow > 0.05f) next_grid[n].foam += flow * 0.5f;
+        for(int y=0; y<GRID_SIZE; y++) {
+            for(int x=0; x<GRID_SIZE; x++) {
+                int me = y * GRID_SIZE + x;
+                next_grid[me] = grid[me]; 
+                float w = grid[me].water;
+                if(w < 0.001f) continue;
+                int nx_coords[] = {x+1, x-1, x, x};
+                int ny_coords[] = {y, y, y+1, y-1};
+                for(int k=0; k<4; k++) {
+                    int tx = nx_coords[k], ty = ny_coords[k];
+                    if(tx>=0 && tx<GRID_SIZE && ty>=0 && ty<GRID_SIZE) {
+                        int ni = ty*GRID_SIZE + tx;
+                        float h_diff = w - grid[ni].water;
+                        if(h_diff > 0.001f) {
+                            float flow = h_diff * dt * 12.0f;
+                            if(grid[ni].water < 0.2f && w < 1.5f) flow *= 0.02f; 
+                            flow = std::min(flow, w * 0.35f);
+                            next_grid[me].water -= flow; next_grid[ni].water += flow;
                         }
                     }
                 }
             }
         }
-
-        // Chemical Reactions (Sub-stepped for stability)
-        for (int i = 0; i < width * height; i++) {
-            // Water + Lava = Rock
-            if (next_grid[i].densities[0] > 0.05f && next_grid[i].densities[1] > 0.05f) {
-                float reaction = std::min(next_grid[i].densities[0], next_grid[i].densities[1]) * 0.5f;
-                next_grid[i].densities[0] -= reaction;
-                next_grid[i].densities[1] -= reaction;
-                next_grid[i].terrain_height += reaction * 1.5f;
-            }
-            // Fire burn Gas
-            if (next_grid[i].densities[2] > 0.05f && (next_grid[i].densities[4] > 0.1f || next_grid[i].densities[1] > 0.1f)) {
-                float burn = next_grid[i].densities[2] * 0.5f;
-                next_grid[i].densities[2] -= burn;
-                next_grid[i].densities[4] += burn * 1.2f;
-            }
-            // Fire decay
-            next_grid[i].densities[4] -= dt * 2.0f;
-            if (next_grid[i].densities[4] < 0) next_grid[i].densities[4] = 0;
-            next_grid[i].foam *= 0.98f;
-        }
-
-        // Laplacian Smoothing (Anti-checkerboard)
-        for (int y = 1; y < height - 1; y++) {
-            for (int x = 1; x < width - 1; x++) {
-                int idx = get_idx(x, y);
-                for (int t = 0; t < MAX_FLUID_TYPES; t++) {
-                    float avg = (next_grid[get_idx(x+1, y)].densities[t] + 
-                                 next_grid[get_idx(x-1, y)].densities[t] + 
-                                 next_grid[get_idx(x, y+1)].densities[t] + 
-                                 next_grid[get_idx(x, y-1)].densities[t]) * 0.25f;
-                    next_grid[idx].densities[t] = next_grid[idx].densities[t] * 0.9f + avg * 0.1f;
-                }
-            }
-        }
-        grid = next_grid;
-    }
-
-    void Update(float dt) {
-        time += dt;
-        // Sub-stepping: 4 steps per frame for rock-solid stability
-        int substeps = 4;
-        float sub_dt = dt / (float)substeps;
-        for (int i = 0; i < substeps; i++) {
-            Step(sub_dt);
+        for (int i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
+            next_grid[i].flash *= 0.7f;
+            next_grid[i].water = std::clamp(next_grid[i].water, 0.0f, 15.0f);
+            grid[i] = next_grid[i];
         }
     }
 };
 
-int main() {
-    InitWindow(SCREEN_SIZE, SCREEN_SIZE, "Tidebreaker - SUPER STABLE ENGINE");
-    SetTargetFPS(60);
+class Hero {
+public:
+    Vector2 pos;
+    float health = 100.0f;
+    float xp = 0.0f;
+    int level = 1;
+    Bullet bullets[MAX_BULLETS];
+    float fireTimer = 0;
+    int multishot = 0;
+    float pressureMult = 1.0f;
+    bool reactive = false;
+    bool boilingWake = false;
 
-    Image bgImage = GenImageChecked(SCREEN_SIZE, SCREEN_SIZE, 60, 60, {15, 15, 20, 255}, {25, 25, 30, 255});
-    Texture2D bgTexture = LoadTextureFromImage(bgImage); UnloadImage(bgImage);
-    
+    Hero() { Reset(); }
+    void Reset() {
+        pos = {SCREEN_SIZE/2.0f, SCREEN_SIZE/2.0f}; health=100; xp=0; level=1;
+        multishot=0; pressureMult=1.0f; reactive=false; boilingWake=false;
+        for(int i=0; i<MAX_BULLETS; i++) bullets[i].active = false;
+    }
+
+    void Update(FluidSim& sim, float dt) {
+        float speed = 250.0f;
+        bool moving = false;
+        if (IsKeyDown(KEY_W)) { pos.y -= speed * dt; moving = true; }
+        if (IsKeyDown(KEY_S)) { pos.y += speed * dt; moving = true; }
+        if (IsKeyDown(KEY_A)) { pos.x -= speed * dt; moving = true; }
+        if (IsKeyDown(KEY_D)) { pos.x += speed * dt; moving = true; }
+        if (moving) speed = 300.0f;
+
+        if (boilingWake) sim.AddDensity((int)(pos.x/CELL_SIZE), (int)(pos.y/CELL_SIZE), -4.0f, 4);
+
+        fireTimer -= dt;
+        if (fireTimer <= 0) {
+            float maxW = 0.1f; int tx=-1, ty=-1;
+            int hx=(int)(pos.x/CELL_SIZE), hy=(int)(pos.y/CELL_SIZE);
+            for(int dy=-60; dy<=60; dy+=4) for(int dx=-60; dx<=60; dx+=4) {
+                int nx = hx+dx; int ny = hy+dy;
+                if(nx>=0 && nx<GRID_SIZE && ny>=0 && ny<GRID_SIZE) {
+                    float w = sim.grid[ny*GRID_SIZE+nx].water;
+                    if(w > maxW) { maxW=w; tx=nx; ty=ny; }
+                }
+            }
+            if(tx != -1) {
+                Vector2 tPos = {(float)tx*CELL_SIZE, (float)ty*CELL_SIZE};
+                Vector2 dir = {tPos.x-pos.x, tPos.y-pos.y};
+                float d = std::sqrt(dir.x*dir.x + dir.y*dir.y);
+                if (d > 0.1f) {
+                    dir = {dir.x/d, dir.y/d};
+                    float bSpeed = (selectedWeapon == RAILGUN) ? 2200 : 1200;
+                    float rate = (selectedWeapon == REPEATER) ? 0.06f : (selectedWeapon == RAILGUN ? 0.7f : 1.1f);
+                    float dmg = (selectedWeapon == REPEATER) ? 10.0f : 35.0f;
+                    dmg *= (1.0f + (inventory[selectedWeapon].tier - 1) * 0.5f) * pressureMult;
+                    for(int s=0; s<=multishot; s++) {
+                        for(int i=0; i<MAX_BULLETS; i++) if(!bullets[i].active) {
+                            float spread = (s - multishot/2.0f) * 0.15f;
+                            bullets[i] = {pos, pos, {(dir.x+spread)*bSpeed, (dir.y-spread)*bSpeed}, dmg, (float)(selectedWeapon==MORTAR ? 35 : 10), true, (selectedWeapon==MORTAR), 0};
+                            break;
+                        }
+                    }
+                    fireTimer = rate;
+                }
+            }
+        }
+
+        for(int i=0; i<MAX_BULLETS; i++) if(bullets[i].active) {
+            bullets[i].prevPos = bullets[i].pos;
+            bullets[i].pos.x += bullets[i].vel.x*dt; bullets[i].pos.y += bullets[i].vel.y*dt;
+            if(bullets[i].isMortar) bullets[i].timer += dt;
+            int gx = (int)(bullets[i].pos.x/CELL_SIZE), gy = (int)(bullets[i].pos.y/CELL_SIZE);
+            bool hit = false;
+            if(gx<0||gx>=GRID_SIZE||gy<0||gy>=GRID_SIZE) bullets[i].active=false;
+            else if(bullets[i].isMortar && bullets[i].timer > 0.6f) hit=true;
+            else if(!bullets[i].isMortar && sim.grid[gy*GRID_SIZE+gx].water > 0.1f) hit=true;
+            if(hit) {
+                sim.AddDensity(gx, gy, -bullets[i].power, (int)bullets[i].radius);
+                xp += 25.0f; bullets[i].active=false;
+            }
+        }
+        int midx = std::clamp((int)(pos.x/CELL_SIZE), 0, GRID_SIZE-1) + std::clamp((int)(pos.y/CELL_SIZE), 0, GRID_SIZE-1)*GRID_SIZE;
+        if(sim.grid[midx].water > 1.2f) health -= 75.0f * dt;
+        pos.x = std::clamp(pos.x, 10.0f, (float)SCREEN_SIZE-10.0f);
+        pos.y = std::clamp(pos.y, 10.0f, (float)SCREEN_SIZE-10.0f);
+    }
+
+    void Draw() {
+        for(int i=0; i<MAX_BULLETS; i++) if(bullets[i].active) {
+            DrawLineEx(bullets[i].prevPos, bullets[i].pos, 3.0f, ORANGE);
+            DrawLineEx(bullets[i].prevPos, bullets[i].pos, 1.0f, WHITE);
+        }
+        DrawCircleV(pos, 14, SKYBLUE);
+        DrawCircleLinesV(pos, 16, WHITE);
+    }
+};
+
+int main() {
+    InitWindow(SCREEN_SIZE, SCREEN_SIZE, "TIDEBREAKER: SEAMLESS JUICE");
+    SetTargetFPS(60);
+    FluidSim sim; Hero hero; GameState state = LOBBY;
+    std::vector<Card> hand;
+    std::vector<Card> deck = {
+        {MULTISHOT, "Triple Stream", "Fire +1 additional projectile."},
+        {HIGH_PRESSURE, "High Pressure", "+25% Evaporation Power."},
+        {BOILING_WAKE, "Boiling Wake", "Leave a trail of steam."},
+        {REACTIVE_SHELLS, "Reactive", "Bullets split on impact."}
+    };
+
     Image fluidImage = GenImageColor(GRID_SIZE, GRID_SIZE, BLANK);
     Texture2D fluidTexture = LoadTextureFromImage(fluidImage);
     SetTextureFilter(fluidTexture, TEXTURE_FILTER_BILINEAR);
+    Color* pixels = (Color*)RL_MALLOC(GRID_SIZE * GRID_SIZE * sizeof(Color));
 
-    FluidSim sim(GRID_SIZE, GRID_SIZE);
-    int selected_type = 0;
-
-    while (!WindowShouldClose()) {
-        float dt = GetFrameTime();
-        if (dt > 0.1f) dt = 0.1f; // Cap dt for safety
-
-        Vector2 m = GetMousePosition();
-        int gx = m.x / CELL_SIZE; int gy = m.y / CELL_SIZE;
-
-        if (IsMouseButtonDown(MOUSE_LEFT_BUTTON)) sim.AddDensity(gx, gy, selected_type, 2.5f);
-        if (IsMouseButtonDown(MOUSE_RIGHT_BUTTON)) sim.SetTerrain(gx, gy, 1.0f);
-        
-        if (IsKeyPressed(KEY_ONE)) selected_type = 0;
-        if (IsKeyPressed(KEY_TWO)) selected_type = 1;
-        if (IsKeyPressed(KEY_THREE)) selected_type = 2;
-        if (IsKeyPressed(KEY_FOUR)) selected_type = 3;
-        if (IsKeyPressed(KEY_SPACE)) {
-            for(auto& c : sim.grid) {
-                for(int i=0; i<MAX_FLUID_TYPES; i++) c.densities[i] = 0;
-                c.terrain_height = c.foam = 0;
-            }
-        }
-
-        sim.Update(dt);
-
-        // Render to texture
-        Color* pixels = (Color*)malloc(GRID_SIZE * GRID_SIZE * sizeof(Color));
-        for (int i = 0; i < GRID_SIZE * GRID_SIZE; i++) {
-            float total_d = sim.grid[i].TotalFluid();
-            if (sim.grid[i].terrain_height > 0.1f) {
-                unsigned char v = (unsigned char)(sim.grid[i].terrain_height * 100.0f) + 40;
-                pixels[i] = { v, (unsigned char)(v*0.9f), (unsigned char)(v*0.8f), 255 };
-            } else if (total_d > 0.05f) {
-                float r=0, g=0, b=0, a=0;
-                for(int t=0; t<MAX_FLUID_TYPES; t++) {
-                    float d = sim.grid[i].densities[t];
-                    r += FLUID_REGISTRY[t].color.r * d; g += FLUID_REGISTRY[t].color.g * d;
-                    b += FLUID_REGISTRY[t].color.b * d; a += FLUID_REGISTRY[t].color.a * d;
+    while(!WindowShouldClose()) {
+        float dt = std::min(GetFrameTime(), 0.1f);
+        if(state == LOBBY) {
+            BeginDrawing(); ClearBackground({20,20,30,255});
+            DrawText("HANGAR", 20, 20, 40, GOLD);
+            const char* names[] = {"REPEATER", "RAILGUN", "MORTAR"};
+            for(int i=0; i<3; i++) {
+                WeaponType t = (WeaponType)i;
+                if (inventory.find(t) == inventory.end()) continue;
+                Color col = (selectedWeapon == t) ? ORANGE : GRAY;
+                Rectangle r = {20.0f, 100.0f + (float)i*80.0f, 300.0f, 60.0f};
+                DrawRectangleRec(r, col);
+                DrawText(TextFormat("%s (T%d)", names[i], inventory[t].tier), 30, (int)r.y+10, 20, WHITE);
+                if(inventory[t].count >= 3) {
+                    Rectangle mr = {340.0f, r.y, 100.0f, 60.0f}; DrawRectangleRec(mr, GREEN);
+                    DrawText("MERGE", 355, (int)mr.y+20, 20, BLACK);
+                    if(IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(GetMousePosition(), mr)) {
+                        inventory[t].count -= 3; inventory[t].tier++;
+                    }
                 }
-                pixels[i] = { (unsigned char)std::clamp(r/total_d, 0.0f, 255.0f), 
-                               (unsigned char)std::clamp(g/total_d, 0.0f, 255.0f), 
-                               (unsigned char)std::clamp(b/total_d, 0.0f, 255.0f), 
-                               (unsigned char)std::clamp(a, 0.0f, 200.0f) };
-                if (sim.grid[i].foam > 0.1f) {
-                    int f = (int)std::clamp(sim.grid[i].foam * 120.0f, 0.0f, 255.0f);
-                    pixels[i].r = std::min(255, pixels[i].r + f);
-                    pixels[i].g = std::min(255, pixels[i].g + f);
-                    pixels[i].b = std::min(255, pixels[i].b + f);
-                }
-            } else pixels[i] = BLANK;
-        }
-        UpdateTexture(fluidTexture, pixels);
-        free(pixels);
-
-        BeginDrawing();
-        ClearBackground(BLACK);
-        
-        // Refracted BG
-        for (int y = 0; y < GRID_SIZE; y += 2) {
-            for (int x = 0; x < GRID_SIZE; x += 2) {
-                int idx = sim.get_idx(x, y);
-                float total_d = sim.grid[idx].TotalFluid();
-                float nx = (sim.grid[sim.get_idx(x+2, y)].TotalHeight() - sim.grid[sim.get_idx(x-2, y)].TotalHeight());
-                float ny = (sim.grid[sim.get_idx(x, y+2)].TotalHeight() - sim.grid[sim.get_idx(x, y-2)].TotalHeight());
-                float ior = 0;
-                if (total_d > 0.05f) {
-                    for(int t=0; t<MAX_FLUID_TYPES; t++) ior += (sim.grid[idx].densities[t] / total_d) * FLUID_REGISTRY[t].ior;
-                }
-                Rectangle src = { (float)x * CELL_SIZE + nx * ior * 45.0f, (float)y * CELL_SIZE + ny * ior * 45.0f, (float)CELL_SIZE * 2, (float)CELL_SIZE * 2 };
-                DrawTexturePro(bgTexture, src, { (float)x * CELL_SIZE, (float)y * CELL_SIZE, (float)CELL_SIZE * 2, (float)CELL_SIZE * 2 }, {0,0}, 0, WHITE);
+                if(IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(GetMousePosition(), r)) selectedWeapon = t;
             }
-        }
-
-        DrawTextureEx(fluidTexture, {0, 0}, 0, (float)CELL_SIZE, WHITE);
-        
-        // Specular pass
-        for (int y = 0; y < GRID_SIZE; y += 4) {
-            for (int x = 0; x < GRID_SIZE; x += 4) {
-                int idx = sim.get_idx(x, y);
-                if (sim.grid[idx].TotalFluid() < 0.1f) continue;
-                float nx = (sim.grid[sim.get_idx(x+1, y)].TotalHeight() - sim.grid[sim.get_idx(x-1, y)].TotalHeight());
-                float ny = (sim.grid[sim.get_idx(x, y+1)].TotalHeight() - sim.grid[sim.get_idx(x, y-1)].TotalHeight());
-                float s = std::sqrt(nx*nx + ny*ny);
-                if (s > 0.15f) DrawCircle(x * CELL_SIZE, y * CELL_SIZE, 2, {255, 255, 255, (unsigned char)std::clamp(s*400.0f, 0.0f, 160.0f)});
+            Rectangle dr = {20.0f, (float)SCREEN_SIZE-80, 200.0f, 60.0f}; DrawRectangleRec(dr, SKYBLUE);
+            DrawText("DEPLOY", 60, SCREEN_SIZE-60, 30, WHITE);
+            if(IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(GetMousePosition(), dr)) { state = PLAYING; sim.Reset(); hero.Reset(); }
+            EndDrawing();
+        } else if(state == PLAYING) {
+            sim.Update(dt); hero.Update(sim, dt);
+            
+            float xpNeeded = hero.level * 1500.0f;
+            if(hero.xp >= xpNeeded) { 
+                hero.xp -= xpNeeded; 
+                hero.level++; 
+                state = LEVEL_UP; 
+                hand.clear(); 
+                for(int i=0; i<3; i++) hand.push_back(deck[GetRandomValue(0, (int)deck.size()-1)]); 
             }
-        }
+            
+            if(hero.health <= 0) state = GAME_OVER;
+            if(sim.timer >= 120.0f) { inventory[selectedWeapon].count++; state = VICTORY; }
+            
+            for(int i=0; i<GRID_SIZE*GRID_SIZE; i++) {
+                float w = std::max(0.0f, sim.grid[i].water);
+                if(w > 0.05f) {
+                    float logW = log1pf(w);
+                    float alpha = std::clamp(logW * 40.0f, 10.0f, 80.0f);
+                    float depthF = std::clamp(logW * 0.4f, 0.0f, 1.0f);
+                    pixels[i].r = (unsigned char)std::clamp(0 * (1.0f - depthF), 0.0f, 255.0f);
+                    pixels[i].g = (unsigned char)std::clamp(150 * (1.0f - depthF), 0.0f, 255.0f);
+                    pixels[i].b = (unsigned char)std::clamp(255 * (1.0f - depthF) + 100 * depthF, 0.0f, 255.0f);
+                    pixels[i].a = (unsigned char)std::clamp(alpha, 0.0f, 255.0f);
+                    if(sim.grid[i].flash > 0.05f) {
+                        float f = std::clamp(sim.grid[i].flash, 0.0f, 1.0f);
+                        pixels[i].r = (unsigned char)std::min(255, (int)(pixels[i].r + f * 150));
+                        pixels[i].g = (unsigned char)std::min(255, (int)(pixels[i].g + f * 200));
+                        pixels[i].b = (unsigned char)std::min(255, (int)(pixels[i].b + f * 255));
+                    }
+                } else pixels[i] = BLANK;
+            }
+            UpdateTexture(fluidTexture, pixels);
 
-        DrawRectangle(0, 0, SCREEN_SIZE, 60, {0, 0, 0, 220});
-        DrawText("TIDEBREAKER: SUPER STABLE ENGINE (4X Sub-stepping)", 10, 10, 20, GOLD);
-        DrawFPS(SCREEN_SIZE - 100, 10);
-        EndDrawing();
+            BeginDrawing(); ClearBackground({5, 5, 15, 255});
+            for(int i=0; i<=SCREEN_SIZE; i += 40) {
+                rlBegin(RL_LINES);
+                for(int j=0; j<SCREEN_SIZE; j += 10) {
+                    int gx = std::clamp(i/CELL_SIZE, 0, GRID_SIZE-1); int gy = std::clamp(j/CELL_SIZE, 0, GRID_SIZE-1);
+                    float nx = (sim.grid[sim.idx(gx+2, gy)].water - sim.grid[sim.idx(gx-2, gy)].water) * 15.0f;
+                    float ny = (sim.grid[sim.idx(gx, gy+2)].water - sim.grid[sim.idx(gx, gy-2)].water) * 15.0f;
+                    rlColor4ub(0, 100, 200, 50); rlVertex2f(i + nx, j + ny); rlVertex2f(i + nx, j + 10 + ny);
+                }
+                rlEnd();
+            }
+            for(int j=0; j<=SCREEN_SIZE; j += 40) {
+                rlBegin(RL_LINES);
+                for(int i=0; i<SCREEN_SIZE; i += 10) {
+                    int gx = std::clamp(i/CELL_SIZE, 0, GRID_SIZE-1); int gy = std::clamp(j/CELL_SIZE, 0, GRID_SIZE-1);
+                    float nx = (sim.grid[sim.idx(gx+2, gy)].water - sim.grid[sim.idx(gx-2, gy)].water) * 15.0f;
+                    float ny = (sim.grid[sim.idx(gx, gy+2)].water - sim.grid[sim.idx(gx, gy-2)].water) * 15.0f;
+                    rlColor4ub(0, 100, 200, 50); rlVertex2f(i + nx, j + ny); rlVertex2f(i + 10 + nx, j + ny);
+                }
+                rlEnd();
+            }
+            rlSetBlendMode(RL_BLEND_ADDITIVE);
+            DrawTextureEx(fluidTexture, {0,0}, 0, (float)CELL_SIZE, WHITE);
+            rlSetBlendMode(RL_BLEND_ALPHA);
+            hero.Draw();
+            DrawRectangle(0,0,SCREEN_SIZE,40,{0,0,0,180});
+            DrawRectangle(0,40,(int)(SCREEN_SIZE * (hero.xp / xpNeeded)), 5, GOLD);
+            DrawText(TextFormat("LVL %d | TIME: %.0f", hero.level, 120-sim.timer), 10, 10, 20, GOLD);
+            EndDrawing();
+        } else if(state == LEVEL_UP) {
+            BeginDrawing(); DrawRectangle(0,0,SCREEN_SIZE,SCREEN_SIZE,{0,0,0,200});
+            DrawText("SYSTEM UPGRADE", 50, 50, 40, GREEN);
+            for(int i=0; i<3; i++) {
+                Rectangle r = {50.0f, 150.0f + (float)i*120.0f, (float)SCREEN_SIZE-100, 100.0f};
+                DrawRectangleRec(r, {30,30,40,255}); DrawRectangleLinesEx(r, 2, GREEN);
+                DrawText(hand[i].name.c_str(), 70, (int)r.y+10, 30, WHITE);
+                if(IsMouseButtonPressed(MOUSE_LEFT_BUTTON) && CheckCollisionPointRec(GetMousePosition(), r)) {
+                    if(hand[i].type == MULTISHOT) hero.multishot++;
+                    if(hand[i].type == HIGH_PRESSURE) hero.pressureMult += 0.25f;
+                    if(hand[i].type == BOILING_WAKE) hero.boilingWake = true;
+                    if(hand[i].type == REACTIVE_SHELLS) hero.reactive = true;
+                    state = PLAYING;
+                }
+            }
+            EndDrawing();
+        } else {
+            BeginDrawing(); ClearBackground(BLACK);
+            DrawText((state==VICTORY)?"MISSION COMPLETE":"CRITICAL FAILURE", 50, SCREEN_SIZE/2 - 50, 40, (state==VICTORY)?GOLD:RED);
+            DrawText("CLICK TO RETURN TO HANGAR", 80, SCREEN_SIZE/2 + 60, 20, GRAY);
+            if(IsMouseButtonPressed(MOUSE_LEFT_BUTTON)) state = LOBBY;
+            EndDrawing();
+        }
     }
-    UnloadTexture(bgTexture); UnloadTexture(fluidTexture);
-    CloseWindow();
-    return 0;
+    RL_FREE(pixels); UnloadTexture(fluidTexture);
+    CloseWindow(); return 0;
 }

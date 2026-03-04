@@ -1,5 +1,5 @@
-# Binaries
-tidebreaker
+# Logs
+*.log
 
 # Local Dependencies
 vendor/

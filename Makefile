@@ -6,7 +6,7 @@ INCLUDE_PATH = -I$(RAYLIB_PATH) -I$(RAYLIB_PATH)/external/glfw/include
 LIB_PATH = -L$(RAYLIB_PATH)
 
 CXX = g++
-CXXFLAGS = -std=c++17 -O3 -Wall $(INCLUDE_PATH)
+CXXFLAGS = -std=c++17 -O3 -Wall $(INCLUDE_PATH) -D_DEFAULT_SOURCE
 LDFLAGS = $(LIB_PATH) -lraylib -lGL -lm -lpthread -ldl -lrt -lX11
 
 TARGET = tidebreaker
