@@ -1,0 +1,9 @@
+# Binaries
+tidebreaker
+
+# Local Dependencies
+vendor/
+
+# Build Artifacts
+*.o
+*.a
