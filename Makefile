@@ -22,7 +22,7 @@ CXX = g++
 CXXFLAGS = -std=c++17 -O3 -Wall $(INCLUDE_PATH) -D_DEFAULT_SOURCE
 
 TARGET = tidebreaker
-SRC = main.cpp
+SRC = main.cpp FluidSim.cpp Hero.cpp Globals.cpp
 
 all: $(TARGET)
 
